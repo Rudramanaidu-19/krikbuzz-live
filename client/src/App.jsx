@@ -2,14 +2,36 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { motion } from "framer-motion";
 import {
-  Activity, LayoutDashboard, Radio, Trophy, Target,
-  MessageCircle, Sparkles, ChevronRight, Zap, CircleDot,
-  Menu, X, ArrowUpRight, ShieldCheck, Send, LogIn,
-  LogOut, RefreshCw
+  Activity,
+  LayoutDashboard,
+  Radio,
+  Trophy,
+  Target,
+  MessageCircle,
+  Sparkles,
+  ChevronRight,
+  Zap,
+  CircleDot,
+  Menu,
+  X,
+  ArrowUpRight,
+  ShieldCheck,
+  Send,
+  LogIn,
+  LogOut,
+  RefreshCw,
 } from "lucide-react";
 
-const API = import.meta.env.VITE_API_URL || "http://localhost:5000";
-const WS = API.replace(/^http/, "ws");
+// Prefer the new Vercel environment variable.
+// Remove any trailing slash to prevent double slashes in API requests.
+const API = (
+  import.meta.env.VITE_API_BASE_URL ||
+  import.meta.env.VITE_API_URL ||
+  "http://localhost:5000"
+).replace(/\/+$/, "");
+
+const WS = API.replace(/^https:/i, "wss:").replace(/^http:/i, "ws:");
+
 const MATCH_ID = "demo";
 
 const navigation = [
@@ -21,17 +43,28 @@ const navigation = [
   { name: "Ask AI", icon: Sparkles },
 ];
 
+// Common API request helper
 async function request(path, options = {}) {
   const token = localStorage.getItem("krikbuzz_token");
 
-  const response = await fetch(`${API}${path}`, {
-    ...options,
-    headers: {
-      "Content-Type": "application/json",
-      ...(token ? { Authorization: `Bearer ${token}` } : {}),
-      ...options.headers,
-    },
-  });
+  let response;
+
+  try {
+    response = await fetch(`${API}${path}`, {
+      ...options,
+      headers: {
+        "Content-Type": "application/json",
+        ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        ...options.headers,
+      },
+    });
+  } catch (error) {
+    console.error("API connection error:", error);
+
+    throw new Error(
+      "Cannot connect to the backend. Please check the API URL and Render service status."
+    );
+  }
 
   const data = await response.json().catch(() => ({}));
 
@@ -82,15 +115,20 @@ function App() {
 
   const legalBalls = Number(match?.legalBalls || 0);
   const currentOver = Math.floor(legalBalls / 6);
+
   const overs = `${Math.floor(legalBalls / 6)}.${legalBalls % 6}`;
+
   const runRate = legalBalls
     ? ((Number(match?.runs || 0) * 6) / legalBalls).toFixed(2)
     : "0.00";
 
+  // LOAD MATCH
   const loadMatch = useCallback(async () => {
     try {
       const data = await request("/api/matches");
+
       const matches = Array.isArray(data) ? data : data.matches || [];
+
       const demo = matches.find(
         (item) => item.matchId === MATCH_ID || item._id === MATCH_ID
       );
@@ -110,12 +148,15 @@ function App() {
     }
   }, []);
 
+  // LOAD BALLS
   const loadBalls = useCallback(async () => {
     try {
       const data = await request(
         `/api/matches/${MATCH_ID}/balls?since=0`
       );
+
       const receivedBalls = data.balls || [];
+
       setBalls(receivedBalls);
 
       lastSeqRef.current = receivedBalls.reduce(
@@ -127,11 +168,13 @@ function App() {
     }
   }, []);
 
+  // LOAD LEADERBOARD
   const loadLeaderboard = useCallback(async () => {
     try {
       const data = await request(
         `/api/matches/${MATCH_ID}/leaderboard`
       );
+
       setLeaderboard(
         Array.isArray(data) ? data : data.leaderboard || []
       );
@@ -140,15 +183,18 @@ function App() {
     }
   }, []);
 
+  // LOAD CHAT MESSAGES
   const loadMessages = useCallback(async () => {
     try {
       const data = await request(`/api/matches/${MATCH_ID}/chat`);
+
       setMessages(data.messages || data.chats || []);
     } catch (err) {
       console.error("Chat:", err.message);
     }
   }, []);
 
+  // INITIAL DATA AND PERIODIC REFRESH
   useEffect(() => {
     loadMatch();
     loadBalls();
@@ -163,7 +209,7 @@ function App() {
     return () => clearInterval(timer);
   }, [loadMatch, loadBalls, loadLeaderboard, loadMessages]);
 
-  // WebSocket connection with missed-ball recovery.
+  // WEBSOCKET CONNECTION WITH MISSED-BALL RECOVERY
   useEffect(() => {
     let socket;
     let reconnectTimer;
@@ -172,64 +218,101 @@ function App() {
     const connect = () => {
       if (stopped) return;
 
-      socket = new WebSocket(
-        `${WS}/ws?matchId=${MATCH_ID}&since=${lastSeqRef.current}`
-      );
+      try {
+        socket = new WebSocket(
+          `${WS}/ws?matchId=${MATCH_ID}&since=${lastSeqRef.current}`
+        );
 
-      socket.onmessage = (event) => {
-        try {
-          const data = JSON.parse(event.data);
+        socket.onopen = () => {
+          console.log("Krikbuzz WebSocket connected.");
+        };
 
-          if (data.type === "ball") {
-            setBalls((previous) => {
-              if (previous.some((item) => item.seq === data.seq)) {
-                return previous;
-              }
+        socket.onmessage = (event) => {
+          try {
+            const data = JSON.parse(event.data);
 
-              lastSeqRef.current = Math.max(
-                lastSeqRef.current,
-                Number(data.seq || 0)
+            if (data.type === "ball") {
+              setBalls((previous) => {
+                const sequence = Number(data.seq);
+
+                if (
+                  previous.some(
+                    (item) => Number(item.seq) === sequence
+                  )
+                ) {
+                  return previous;
+                }
+
+                lastSeqRef.current = Math.max(
+                  lastSeqRef.current,
+                  sequence
+                );
+
+                return [...previous, data]
+                  .sort(
+                    (a, b) => Number(a.seq) - Number(b.seq)
+                  )
+                  .slice(-100);
+              });
+
+              loadMatch();
+            }
+
+            if (data.type === "commentary") {
+              setBalls((previous) =>
+                previous.map((ball) =>
+                  Number(ball.seq) === Number(data.seq)
+                    ? {
+                        ...ball,
+                        commentary:
+                          data.commentary ||
+                          data.ball?.commentary ||
+                          "",
+                      }
+                    : ball
+                )
               );
+            }
 
-              return [...previous, data]
-                .sort((a, b) => a.seq - b.seq)
-                .slice(-100);
-            });
+            if (data.type === "chat" && data.chat) {
+              setMessages((previous) => {
+                const incomingId = data.chat._id;
 
-            loadMatch();
+                if (
+                  incomingId &&
+                  previous.some(
+                    (item) => item._id === incomingId
+                  )
+                ) {
+                  return previous;
+                }
+
+                return [...previous, data.chat].slice(-100);
+              });
+            }
+          } catch (err) {
+            console.error("WebSocket message error:", err);
           }
+        };
 
-          if (data.type === "commentary") {
-            setBalls((previous) =>
-              previous.map((ball) =>
-                ball.seq === data.seq
-                  ? {
-                      ...ball,
-                      commentary:
-                        data.commentary || data.ball?.commentary || "",
-                    }
-                  : ball
-              )
-            );
+        socket.onclose = () => {
+          if (!stopped) {
+            console.log("WebSocket disconnected. Reconnecting...");
+
+            reconnectTimer = setTimeout(connect, 3000);
           }
+        };
 
-          if (data.type === "chat" && data.chat) {
-            setMessages((previous) =>
-              [...previous, data.chat].slice(-100)
-            );
-          }
-        } catch (err) {
-          console.error("WebSocket message error:", err);
-        }
-      };
+        socket.onerror = () => {
+          socket?.close();
+        };
+      } catch (err) {
+        console.error("WebSocket connection error:", err);
 
-      socket.onclose = () => {
         if (!stopped) {
           reconnectTimer = setTimeout(connect, 3000);
         }
-      };
-
-      socket.onerror = () => socket.close();
+      }
     };
 
     connect();
@@ -244,6 +327,7 @@ function App() {
   // LOGIN AND SIGNUP
   async function handleAuth(event) {
     event.preventDefault();
+
     setAuthLoading(true);
     setError("");
     setNotice("");
@@ -260,7 +344,10 @@ function App() {
       });
 
       localStorage.setItem("krikbuzz_token", data.token);
-      localStorage.setItem("krikbuzz_user", JSON.stringify(data.user));
+      localStorage.setItem(
+        "krikbuzz_user",
+        JSON.stringify(data.user)
+      );
 
       setUser(data.user);
 
@@ -270,7 +357,6 @@ function App() {
           : "Successfully logged in!"
       );
 
-      // Redirect to Dashboard after successful login or signup.
       setActive("Dashboard");
 
       setAuthForm({
@@ -285,9 +371,11 @@ function App() {
     }
   }
 
+  // LOGOUT
   function logout() {
     localStorage.removeItem("krikbuzz_token");
     localStorage.removeItem("krikbuzz_user");
+
     setUser(null);
     setActive("Dashboard");
     setNotice("You have logged out.");
@@ -296,6 +384,7 @@ function App() {
   // PREDICTIONS
   async function submitPrediction(event) {
     event.preventDefault();
+
     setError("");
     setNotice("");
 
@@ -306,16 +395,20 @@ function App() {
     }
 
     try {
-      await request(`/api/matches/${MATCH_ID}/predictions`, {
-        method: "POST",
-        body: JSON.stringify({
-          innings: match?.innings || 1,
-          over: currentOver + 1,
-          bucket,
-        }),
-      });
+      await request(
+        `/api/matches/${MATCH_ID}/predictions`,
+        {
+          method: "POST",
+          body: JSON.stringify({
+            innings: match?.innings || 1,
+            over: currentOver + 1,
+            bucket,
+          }),
+        }
+      );
 
       setNotice("Your prediction was submitted!");
+
       loadLeaderboard();
     } catch (err) {
       setError(err.message);
@@ -337,7 +430,9 @@ function App() {
     try {
       await request(`/api/matches/${MATCH_ID}/chat`, {
         method: "POST",
-        body: JSON.stringify({ text: chatText.trim() }),
+        body: JSON.stringify({
+          text: chatText.trim(),
+        }),
       });
 
       setChatText("");
@@ -357,10 +452,15 @@ function App() {
     setError("");
 
     try {
-      const data = await request(`/api/matches/${MATCH_ID}/ask`, {
-        method: "POST",
-        body: JSON.stringify({ question: question.trim() }),
-      });
+      const data = await request(
+        `/api/matches/${MATCH_ID}/ask`,
+        {
+          method: "POST",
+          body: JSON.stringify({
+            question: question.trim(),
+          }),
+        }
+      );
 
       setAnswer(data.answer || "No answer available.");
     } catch (err) {
@@ -385,10 +485,12 @@ function App() {
               <div className="flex h-11 w-11 items-center justify-center rounded-xl bg-gradient-to-br from-violet-500 to-cyan-500 shadow-lg shadow-violet-500/20">
                 <Activity size={25} />
               </div>
+
               <div>
                 <h1 className="text-xl font-black tracking-tight">
                   KRIK<span className="text-violet-400">BUZZ</span>
                 </h1>
+
                 <p className="text-[10px] tracking-[3px] text-slate-500">
                   LIVE CRICKET CENTRE
                 </p>
@@ -398,6 +500,7 @@ function App() {
             <button
               className="lg:hidden"
               onClick={() => setMobileOpen(false)}
+              aria-label="Close menu"
             >
               <X size={21} />
             </button>
@@ -422,7 +525,9 @@ function App() {
                 }`}
               >
                 <Icon size={19} />
+
                 {name}
+
                 {name === "Live Matches" && (
                   <span className="ml-auto h-2 w-2 animate-pulse rounded-full bg-cyan-400" />
                 )}
@@ -432,10 +537,13 @@ function App() {
 
           <div className="mt-12 rounded-2xl border border-violet-400/20 bg-gradient-to-br from-violet-500/15 to-cyan-500/5 p-4">
             <Sparkles className="mb-3 text-violet-400" size={24} />
+
             <h3 className="font-bold">Krik AI Assistant</h3>
+
             <p className="mt-2 text-xs leading-5 text-slate-400">
               Your intelligent cricket companion.
             </p>
+
             <button
               onClick={() => setActive("Ask AI")}
               className="mt-4 flex items-center gap-2 text-xs font-bold text-cyan-300"
@@ -448,10 +556,12 @@ function App() {
             <div className="flex h-9 w-9 items-center justify-center rounded-full bg-violet-500/20 text-violet-300">
               <ShieldCheck size={18} />
             </div>
+
             <div className="min-w-0 flex-1">
               <p className="truncate text-xs font-semibold">
                 {user?.name || "Guest Account"}
               </p>
+
               <p className="text-[10px] text-slate-500">
                 {user?.role || "Please log in"}
               </p>
@@ -466,13 +576,16 @@ function App() {
               <button
                 className="lg:hidden"
                 onClick={() => setMobileOpen(true)}
+                aria-label="Open menu"
               >
                 <Menu size={23} />
               </button>
+
               <div>
                 <p className="text-xs text-slate-500">
                   Krikbuzz / Overview
                 </p>
+
                 <h2 className="text-lg font-bold">{active}</h2>
               </div>
             </div>
@@ -487,6 +600,7 @@ function App() {
                 }}
                 className="rounded-xl border border-white/10 p-3 text-slate-400 hover:text-white"
                 title="Refresh data"
+                aria-label="Refresh data"
               >
                 <RefreshCw size={17} />
               </button>
@@ -511,24 +625,36 @@ function App() {
 
           <div className="mx-auto max-w-[1600px] space-y-8 p-5 md:p-8">
 
+            {/* ERROR MESSAGE */}
             {error && (
-              <div className="rounded-xl border border-red-400/20 bg-red-500/10 p-4 text-sm text-red-300">
+              <div
+                role="alert"
+                className="rounded-xl border border-red-400/20 bg-red-500/10 p-4 text-sm text-red-300"
+              >
                 {error}
+
                 <button
                   onClick={() => setError("")}
                   className="float-right"
+                  aria-label="Dismiss error"
                 >
                   <X size={16} />
                 </button>
               </div>
             )}
 
+            {/* SUCCESS MESSAGE */}
             {notice && (
-              <div className="rounded-xl border border-cyan-400/20 bg-cyan-500/10 p-4 text-sm text-cyan-300">
+              <div
+                role="status"
+                className="rounded-xl border border-cyan-400/20 bg-cyan-500/10 p-4 text-sm text-cyan-300"
+              >
                 {notice}
+
                 <button
                   onClick={() => setNotice("")}
                   className="float-right"
+                  aria-label="Dismiss notification"
                 >
                   <X size={16} />
                 </button>
@@ -544,6 +670,7 @@ function App() {
                   className="relative overflow-hidden rounded-3xl border border-violet-400/20 bg-gradient-to-br from-[#171631] via-[#11182E] to-[#101D35] p-7 md:p-10"
                 >
                   <div className="pointer-events-none absolute -right-20 -top-32 h-80 w-80 rounded-full bg-violet-500/20 blur-[100px]" />
+
                   <div className="relative z-10 max-w-2xl">
                     <div className="mb-5 inline-flex items-center gap-2 rounded-full border border-violet-400/30 bg-violet-400/10 px-3 py-1.5 text-xs text-violet-300">
                       <Zap size={14} /> THE FUTURE OF CRICKET
@@ -642,10 +769,12 @@ function App() {
               <section className="glass-card p-6 md:p-8">
                 <div className="mb-6 flex items-center gap-3">
                   <Target className="text-violet-400" size={25} />
+
                   <div>
                     <h2 className="text-xl font-bold">
                       Predict the next over
                     </h2>
+
                     <p className="text-xs text-slate-500">
                       Select the expected total runs for the next over.
                     </p>
@@ -712,6 +841,7 @@ function App() {
                           <span className="font-black text-violet-300">
                             #{index + 1}
                           </span>
+
                           <span className="text-sm font-semibold">
                             {item.name || item.username || "Fan"}
                           </span>
@@ -750,6 +880,7 @@ function App() {
                       <p className="text-xs font-bold text-violet-300">
                         {message.username || message.user?.name || "Fan"}
                       </p>
+
                       <p className="mt-1 break-words text-sm text-slate-300">
                         {message.text}
                       </p>
@@ -765,8 +896,10 @@ function App() {
                     maxLength={500}
                     className="min-w-0 flex-1 rounded-xl border border-white/10 bg-white/5 px-4 py-3 text-sm outline-none focus:border-violet-400"
                   />
+
                   <button
                     type="submit"
+                    aria-label="Send chat message"
                     className="rounded-xl bg-violet-600 px-5 text-white"
                   >
                     <Send size={18} />
@@ -780,8 +913,10 @@ function App() {
               <section className="glass-card p-6 md:p-8">
                 <div className="mb-6 flex items-center gap-3">
                   <Sparkles className="text-violet-400" size={26} />
+
                   <div>
                     <h2 className="text-xl font-bold">Ask the match</h2>
+
                     <p className="text-xs text-slate-500">
                       Ask questions about statistics stored for this match.
                     </p>
@@ -812,6 +947,7 @@ function App() {
                     <p className="mb-2 text-xs font-bold text-violet-300">
                       MATCH ANSWER
                     </p>
+
                     <p className="text-sm leading-7 text-slate-200">
                       {answer}
                     </p>
@@ -839,7 +975,10 @@ function App() {
                       required
                       value={authForm.name}
                       onChange={(e) =>
-                        setAuthForm({ ...authForm, name: e.target.value })
+                        setAuthForm({
+                          ...authForm,
+                          name: e.target.value,
+                        })
                       }
                       placeholder="Your name"
                       className="w-full rounded-xl border border-white/10 bg-white/5 p-4 text-sm outline-none"
@@ -851,7 +990,10 @@ function App() {
                     type="email"
                     value={authForm.email}
                     onChange={(e) =>
-                      setAuthForm({ ...authForm, email: e.target.value })
+                      setAuthForm({
+                        ...authForm,
+                        email: e.target.value,
+                      })
                     }
                     placeholder="Email address"
                     className="w-full rounded-xl border border-white/10 bg-white/5 p-4 text-sm outline-none"
@@ -863,7 +1005,10 @@ function App() {
                     minLength={6}
                     value={authForm.password}
                     onChange={(e) =>
-                      setAuthForm({ ...authForm, password: e.target.value })
+                      setAuthForm({
+                        ...authForm,
+                        password: e.target.value,
+                      })
                     }
                     placeholder="Password (minimum 6 characters)"
                     className="w-full rounded-xl border border-white/10 bg-white/5 p-4 text-sm outline-none"
@@ -898,6 +1043,7 @@ function App() {
 
             <footer className="flex flex-wrap items-center justify-between gap-3 border-t border-white/5 py-5 text-xs text-slate-600">
               <p>© 2026 Krikbuzz Live. Built for cricket fans.</p>
+
               <p className="flex items-center gap-2">
                 <span className="h-2 w-2 animate-pulse rounded-full bg-violet-400" />
                 Live match centre
@@ -910,6 +1056,7 @@ function App() {
   );
 }
 
+// MATCH SCORECARD
 function MatchCard({ match, overs, runRate, loading }) {
   return (
     <motion.section
@@ -933,11 +1080,14 @@ function MatchCard({ match, overs, runRate, loading }) {
           <div className="flex h-16 w-16 items-center justify-center rounded-2xl bg-blue-500/20 text-2xl font-black text-blue-300">
             IND
           </div>
+
           <div>
             <h3 className="text-lg font-bold">
               {match?.teamA?.name || "India"}
             </h3>
+
             <p className="text-xs text-slate-500">Home team</p>
+
             <p className="mt-2 text-xl font-black">
               {loading
                 ? "..."
@@ -948,6 +1098,7 @@ function MatchCard({ match, overs, runRate, loading }) {
 
         <div className="text-center">
           <p className="text-2xl font-black text-slate-500">VS</p>
+
           <p className="mt-2 text-[10px] tracking-widest text-slate-500">
             INNINGS {match?.innings || 1}
           </p>
@@ -958,7 +1109,9 @@ function MatchCard({ match, overs, runRate, loading }) {
             <h3 className="text-lg font-bold">
               {match?.teamB?.name || "Australia"}
             </h3>
+
             <p className="text-xs text-slate-500">Away team</p>
+
             <p className="mt-2 text-xl font-black">
               {match?.target ? `Target ${match.target}` : ""}
             </p>
@@ -980,17 +1133,22 @@ function MatchCard({ match, overs, runRate, loading }) {
   );
 }
 
+// SCORECARD STAT
 function Stat({ label, value }) {
   return (
     <div className="rounded-xl bg-white/[0.03] p-3">
       <p className="text-[10px] font-bold tracking-widest text-slate-500">
         {label}
       </p>
-      <p className="mt-2 text-lg font-black text-cyan-300">{value}</p>
+
+      <p className="mt-2 text-lg font-black text-cyan-300">
+        {value}
+      </p>
     </div>
   );
 }
 
+// DASHBOARD FEATURE CARDS
 function FeatureCards({ setActive }) {
   const cards = [
     {
@@ -1044,8 +1202,13 @@ function FeatureCards({ setActive }) {
             >
               <Icon size={21} />
             </div>
+
             <h3 className="font-bold">{title}</h3>
-            <p className="mt-2 text-xs text-slate-500">{subtitle}</p>
+
+            <p className="mt-2 text-xs text-slate-500">
+              {subtitle}
+            </p>
+
             <ArrowUpRight className="mt-4 text-slate-500" size={17} />
           </motion.button>
         )
